@@ -1,22 +1,105 @@
 import streamlit as st
-st.set_page_config(page_title="Chinese → Khmer AI Dubbing", page_icon="🎬", layout="wide")
+import tempfile
+import time
+from google import genai
+
+st.set_page_config(
+    page_title="Chinese Khmer AI Dubbing",
+    page_icon="🎬",
+    layout="wide"
+)
+
 st.title("🎬 Chinese → Khmer AI Dubbing Studio")
-st.caption("Prototype: Upload → Transcript → Translation → Khmer Voice → Export")
-st.info("នេះជាគំរូដំបូង។ មុខងារ AI ត្រូវការភ្ជាប់សេវា speech recognition, translation និង Khmer text-to-speech ដែលគាំទ្រភាសាខ្មែរ។")
-uploaded = st.file_uploader("1. Upload វីដេអូរឿងចិន", type=["mp4", "mov", "mkv", "webm"])
+
+st.write("Automatic Chinese transcription powered by Gemini AI")
+
+try:
+    api_key = st.secrets["GEMINI_API_KEY"]
+    client = genai.Client(api_key=api_key)
+except Exception:
+    st.error("Gemini API Key not found. Please check Streamlit Secrets.")
+    st.stop()
+
+uploaded = st.file_uploader(
+    "Upload Chinese video",
+    type=["mp4", "mov", "mkv", "webm"]
+)
+
 if uploaded:
-    st.success(f"បានទទួលឯកសារ៖ {uploaded.name}")
     st.video(uploaded)
-st.subheader("2. អត្ថបទចិន")
-chinese_text = st.text_area("Chinese transcript", height=120)
-st.subheader("3. បកប្រែជាភាសាខ្មែរ")
-khmer_text = st.text_area("Khmer translation", height=150)
-left, right = st.columns(2)
-with left:
-    voice = st.selectbox("ប្រភេទសំឡេង", ["សំឡេងប្រុស", "សំឡេងស្រី"])
-with right:
-    rate = st.slider("ល្បឿននិយាយ", 0.75, 1.25, 1.0, 0.05)
-st.subheader("4. បង្កើតសំឡេង និង 5. Export")
-st.warning("មុខងារបង្កើតសំឡេងខ្មែរ និង Export MP4 មិនទាន់បានភ្ជាប់ទេ។ ត្រូវបន្ថែមសេវា AI ដែលគាំទ្រភាសាខ្មែរ និង FFmpeg នៅជំហានបន្ទាប់។")
-if uploaded:
-    st.download_button("ទាញយកវីដេអូដើម", uploaded.getvalue(), file_name=uploaded.name)
+
+    if st.button("🎧 Start Chinese Transcription"):
+        try:
+            with st.spinner("Uploading video to Gemini..."):
+
+                suffix = "." + uploaded.name.split(".")[-1]
+
+                with tempfile.NamedTemporaryFile(
+                    delete=False,
+                    suffix=suffix
+                ) as temp:
+                    temp.write(uploaded.getvalue())
+                    video_path = temp.name
+
+                video_file = client.files.upload(
+                    file=video_path
+                )
+
+            with st.spinner("Gemini is processing your video..."):
+
+                while True:
+                    video_file = client.files.get(
+                        name=video_file.name
+                    )
+
+                    if video_file.state.name == "ACTIVE":
+                        break
+
+                    if video_file.state.name == "FAILED":
+                        raise Exception("Gemini video processing failed.")
+
+                    time.sleep(5)
+
+            with st.spinner("Transcribing Chinese speech..."):
+
+                response = client.models.generate_content(
+                    model="gemini-3.8-flash",
+                    contents=[
+                        video_file,
+                        """
+                        Listen carefully to the Chinese speech
+                        in this video.
+
+                        Transcribe all spoken Chinese words
+                        accurately in Simplified Chinese.
+
+                        Do not translate.
+                        Do not summarize.
+                        Do not invent dialogue.
+
+                        Include timestamps for each speech segment.
+                        Return only the Chinese transcript.
+                        """
+                    ]
+                )
+
+            st.success("Chinese transcription completed!")
+
+            st.subheader("Chinese Transcript")
+
+            st.text_area(
+                "Transcript",
+                value=response.text or "",
+                height=300
+            )
+
+        except Exception as e:
+            st.error(f"Error: {e}")
+
+        finally:
+            try:
+                import os
+                if "video_path" in locals():
+                    os.remove(video_path)
+            except Exception:
+                pass
