@@ -30,7 +30,7 @@ except Exception:
     st.error("Gemini API Key not found. Please check Streamlit Secrets.")
     st.stop()
 
-MODEL = "gemini-3.8-flash"
+model="gemini-3.5-flash-lite"
 
 # ---------------------------------
 # 3. SESSION STORAGE
