@@ -229,7 +229,7 @@ if uploaded:
     if st.session_state.khmer_translation:
 
         st.download_button(
-            "⬇️ Download Khmer Translation",
+            "⬇️ Download Khmer Translation",៩៨88
             data=st.session_state.khmer_translation,
             file_name="khmer_translation.txt",
             mime="text/plain"
@@ -238,3 +238,146 @@ if uploaded:
         st.success(
             "Step 2 completed! You can now download your Khmer translation."
         )
+# ---------------------------------
+# 9. KHMER AI VOICE GENERATION
+# ---------------------------------
+
+st.divider()
+st.subheader("3. 🎙️ Khmer AI Voice Generation")
+
+st.write(
+    "Create Khmer drama voices using male and female AI voices."
+)
+
+st.info(
+    "Speaker labels: [ប្រុស] for male voice, "
+    "[ស្រី] for female voice."
+)
+
+voice_script = st.text_area(
+    "Khmer dubbing script",
+    placeholder=(
+        "[ប្រុស] សួស្តី តើអ្នកសុខសប្បាយទេ?\n"
+        "[ស្រី] ខ្ញុំសុខសប្បាយទេ អរគុណ។"
+    ),
+    height=250,
+    key="voice_script"
+)
+
+async def generate_voice(text, voice, output_path):
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice
+    )
+    await communicate.save(output_path)
+
+
+def create_dubbing_audio(script):
+
+    lines = [
+        line.strip()
+        for line in script.splitlines()
+        if line.strip()
+    ]
+
+    combined_audio = AudioSegment.empty()
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        for index, line in enumerate(lines):
+
+            if line.startswith("[ប្រុស]"):
+                voice = "km-KH-PisethNeural"
+                text = line.replace("[ប្រុស]", "", 1).strip()
+
+            elif line.startswith("[ស្រី]"):
+                voice = "km-KH-SreymomNeural"
+                text = line.replace("[ស្រី]", "", 1).strip()
+
+            else:
+                continue
+
+            # Remove timestamps if included
+            text = re.sub(
+                r"^\d{2}:\d{2}(?:-\d{2}:\d{2})?\s*",
+                "",
+                text
+            )
+
+            if not text:
+                continue
+
+            output_path = os.path.join(
+                temp_dir,
+                f"voice_{index}.mp3"
+            )
+
+            asyncio.run(
+                generate_voice(
+                    text,
+                    voice,
+                    output_path
+                )
+            )
+
+            segment = AudioSegment.from_mp3(output_path)
+
+            combined_audio += segment
+            combined_audio += AudioSegment.silent(
+                duration=300
+            )
+
+        if len(combined_audio) == 0:
+            raise ValueError(
+                "No valid male or female dialogue found."
+            )
+
+        final_path = os.path.join(
+            temp_dir,
+            "khmer_dubbing.mp3"
+        )
+
+        combined_audio.export(
+            final_path,
+            format="mp3"
+        )
+
+        with open(final_path, "rb") as audio_file:
+            return audio_file.read()
+
+
+if st.button("🎙️ Generate Khmer AI Voices"):
+
+    if not voice_script.strip():
+
+        st.warning("Please enter Khmer dialogue first.")
+
+    else:
+
+        try:
+
+            with st.spinner(
+                "Generating Khmer male and female voices..."
+            ):
+
+                audio_data = create_dubbing_audio(
+                    voice_script
+                )
+
+            st.success("Khmer AI Voice completed!")
+
+            st.audio(
+                audio_data,
+                format="audio/mp3"
+            )
+
+            st.download_button(
+                "⬇️ Download Khmer Dubbing MP3",
+                data=audio_data,
+                file_name="khmer_dubbing.mp3",
+                mime="audio/mpeg"
+            )
+
+        except Exception as e:
+
+            st.error(f"Voice Generation Error: {e}")
