@@ -4,6 +4,13 @@ import tempfile
 import time
 import os
 from google import genai
+import asyncio
+import re
+import edge_tts
+import imageio_ffmpeg
+from pydub import AudioSegment
+
+AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
 # ---------------------------------
 # 1. PAGE SETTINGS
