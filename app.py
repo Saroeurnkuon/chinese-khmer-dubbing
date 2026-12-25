@@ -838,22 +838,73 @@ if uploaded and st.session_state.dubbed_audio:
                 ) as f:
                     f.write(st.session_state.subtitle_srt)
 
-                
-command = [
-    FFMPEG,
-    "-y",
-    "-i", video_path,
-    "-i", audio_path,
-    "-i", srt_path,
-    "-map", "0:v:0",
-    "-map", "1:a:0",
-    "-map", "2:0",
-    "-c:v", "copy",
-    "-c:a", "aac",
-    "-b:a", "192k",
-    "-c:s", "mov_text",
-    "-metadata:s:s:0", "language=khm",
-    output_path
-]
+                command = [
+                    FFMPEG,
+                    "-y",
+                    "-i", video_path,
+                    "-i", audio_path,
+                    "-i", srt_path,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-map", "2:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-c:s", "mov_text",
+                    "-metadata:s:s:0", "language=khm",
+                    "-af", "apad",
+                    "-shortest",
+                    output_path
+                ]
 
-run_ffmpeg(command)
+                with st.spinner(
+                    "Exporting final Khmer video..."
+                ):
+
+                    run_ffmpeg(command)
+
+                with open(output_path, "rb") as f:
+                    video_data = f.read()
+
+                st.session_state.dubbed_video = video_data
+
+            st.success(
+                "Final Khmer video exported successfully!"
+            )
+
+        except Exception as e:
+
+            st.error(f"Video Export Error: {e}")
+
+
+# ==================================================
+# 16. FINAL VIDEO DOWNLOAD
+# ==================================================
+
+if st.session_state.dubbed_video:
+
+    st.subheader("🎬 Final Khmer Dubbed Video")
+
+    st.video(
+        st.session_state.dubbed_video
+    )
+
+    st.download_button(
+        "⬇️ Download Final Khmer MP4",
+        data=st.session_state.dubbed_video,
+        file_name="Chinese_to_Khmer_Dubbed.mp4",
+        mime="video/mp4",
+        use_container_width=True
+    )
+
+
+# ==================================================
+# 17. FOOTER
+# ==================================================
+
+st.divider()
+
+st.caption(
+    "Chinese → Khmer AI Dubbing Studio V2 | "
+    "Gemini AI | Edge TTS | FFmpeg"
+)
