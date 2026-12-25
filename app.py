@@ -1,23 +1,23 @@
 
 import streamlit as st
 import tempfile
-import time
+import subprocess
 import os
 import re
+import time
 import asyncio
-import subprocess
+import imageio_ffmpeg
+import edge_tts
 
 from google import genai
-import edge_tts
-import imageio_ffmpeg
 
 
-# ==========================================
+# ==================================================
 # 1. PAGE SETTINGS
-# ==========================================
+# ==================================================
 
 st.set_page_config(
-    page_title="Chinese Khmer AI Dubbing",
+    page_title="Chinese Khmer AI Dubbing Studio",
     page_icon="🎬",
     layout="wide"
 )
@@ -25,44 +25,41 @@ st.set_page_config(
 st.title("🎬 Chinese → Khmer AI Dubbing Studio")
 
 st.write(
-    "Automatic Chinese transcription, Khmer translation, "
-    "AI voices and video dubbing."
+    "Automatic Chinese transcription, professional Khmer "
+    "translation, Khmer AI voices, subtitles and video export."
 )
 
 
-# ==========================================
-# 2. GEMINI API
-# ==========================================
+# ==================================================
+# 2. GEMINI CONNECTION
+# ==================================================
 
 try:
     API_KEY = st.secrets["GEMINI_API_KEY"]
-
     client = genai.Client(api_key=API_KEY)
 
-except Exception:
-    st.error(
-        "Gemini API Key not found. "
-        "Please check Streamlit Secrets."
-    )
+except Exception as e:
+    st.error("Gemini API Key not found. Check Streamlit Secrets.")
     st.stop()
 
 
 MODEL = st.secrets.get(
     "GEMINI_MODEL",
-    "gemini-3.5-flash-lite"
+    "gemini-3.8-flash"
 )
 
 
-# ==========================================
+# ==================================================
 # 3. SESSION STATE
-# ==========================================
+# ==================================================
 
 defaults = {
     "transcript_text": "",
     "khmer_translation": "",
     "voice_script": "",
     "dubbed_audio": None,
-    "dubbed_video": None
+    "dubbed_video": None,
+    "subtitle_srt": "",
 }
 
 for key, value in defaults.items():
@@ -70,9 +67,9 @@ for key, value in defaults.items():
         st.session_state[key] = value
 
 
-# ==========================================
-# 4. FFMPEG
-# ==========================================
+# ==================================================
+# 4. FFMPEG SETUP
+# ==================================================
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -82,25 +79,159 @@ def run_ffmpeg(command):
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True
+        text=True,
+        timeout=900
     )
 
     if result.returncode != 0:
         raise RuntimeError(
-            result.stderr[-3000:]
+            result.stderr[-2500:]
         )
 
 
-# ==========================================
-# 5. VIDEO UPLOAD
-# ==========================================
+# ==================================================
+# 5. TIMESTAMP FUNCTIONS
+# ==================================================
 
-st.header("1. Upload Chinese Video")
+TIME_PATTERN = (
+    r"\d{2}:\d{2}(?::\d{2})?"
+    r"(?:[,.]\d{1,3})?"
+)
+
+
+def time_to_seconds(value):
+
+    value = value.replace(",", ".")
+
+    parts = value.split(":")
+
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return float(minutes) * 60 + float(seconds)
+
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return (
+            float(hours) * 3600
+            + float(minutes) * 60
+            + float(seconds)
+        )
+
+    raise ValueError("Invalid timestamp: " + value)
+
+
+def seconds_to_srt(seconds):
+
+    milliseconds = int(round(seconds * 1000))
+
+    hours = milliseconds // 3600000
+    milliseconds %= 3600000
+
+    minutes = milliseconds // 60000
+    milliseconds %= 60000
+
+    secs = milliseconds // 1000
+    milliseconds %= 1000
+
+    return (
+        f"{hours:02}:{minutes:02}:{secs:02},"
+        f"{milliseconds:03}"
+    )
+
+
+# ==================================================
+# 6. PARSE DIALOGUE
+# ==================================================
+
+def parse_dialogue(script):
+
+    segments = []
+
+    pattern = re.compile(
+        rf"^\s*({TIME_PATTERN})\s*[-–—]\s*"
+        rf"({TIME_PATTERN})\s*(?:\||:)?\s*(.*?)\s*$"
+    )
+
+    for line in script.splitlines():
+
+        line = line.strip()
+
+        if not line:
+            continue
+
+        match = pattern.match(line)
+
+        if not match:
+            continue
+
+        start = time_to_seconds(match.group(1))
+        end = time_to_seconds(match.group(2))
+
+        text = match.group(3).strip()
+
+        if end <= start or not text:
+            continue
+
+        voice = "default"
+
+        if text.startswith("[ប្រុស]"):
+            voice = "male"
+            text = text.replace("[ប្រុស]", "", 1).strip()
+
+        elif text.startswith("[ស្រី]"):
+            voice = "female"
+            text = text.replace("[ស្រី]", "", 1).strip()
+
+        if text:
+            segments.append({
+                "start": start,
+                "end": end,
+                "text": text,
+                "voice": voice
+            })
+
+    return segments
+
+
+# ==================================================
+# 7. CREATE SRT SUBTITLES
+# ==================================================
+
+def create_srt(script):
+
+    segments = parse_dialogue(script)
+
+    if not segments:
+        raise ValueError(
+            "No valid timestamp dialogue found. "
+            "Please check your Khmer script."
+        )
+
+    output = []
+
+    for index, segment in enumerate(segments, 1):
+
+        text = segment["text"]
+
+        output.append(
+            f"{index}\n"
+            f"{seconds_to_srt(segment['start'])} --> "
+            f"{seconds_to_srt(segment['end'])}\n"
+            f"{text}\n"
+        )
+
+    return "\n".join(output)
+
+
+# ==================================================
+# 8. VIDEO UPLOAD
+# ==================================================
+
+st.header("1. Upload Chinese Drama")
 
 uploaded = st.file_uploader(
-    "Select your Chinese drama video",
-    type=["mp4", "mov", "mkv", "webm"],
-    help="Maximum file size depends on Streamlit settings."
+    "Choose Chinese video",
+    type=["mp4", "mov", "mkv", "webm"]
 )
 
 if uploaded:
@@ -113,12 +244,11 @@ if uploaded:
     )
 
 
-# ==========================================
-# 6. CHINESE TRANSCRIPTION
-# ==========================================
+# ==================================================
+# 9. CHINESE AUTOMATIC TRANSCRIPTION
+# ==================================================
 
 st.header("2. Chinese Automatic Transcription")
-
 
 if uploaded:
 
@@ -140,17 +270,13 @@ if uploaded:
                 temp.write(uploaded.getvalue())
                 video_path = temp.name
 
-            with st.spinner(
-                "Uploading video to Gemini..."
-            ):
+            with st.spinner("Uploading video to Gemini..."):
 
                 video_file = client.files.upload(
                     file=video_path
                 )
 
-            with st.spinner(
-                "Gemini is processing the video..."
-            ):
+            with st.spinner("Processing video..."):
 
                 start_time = time.time()
 
@@ -177,33 +303,41 @@ if uploaded:
 
                     time.sleep(5)
 
-            with st.spinner(
-                "Transcribing Chinese dialogue..."
-            ):
+            prompt = """
+You are an expert Chinese speech transcription system.
+
+Listen carefully to the entire uploaded video.
+
+Transcribe ONLY the Chinese dialogue actually spoken.
+
+STRICT RULES:
+
+1. Use Simplified Chinese characters.
+2. Do not translate.
+3. Do not summarize.
+4. Do not invent missing dialogue.
+5. Preserve the original speaking order.
+6. Identify every separate dialogue segment.
+7. Include accurate timestamps.
+8. Do not include background music descriptions.
+9. Do not include English translations.
+10. Each dialogue segment must be on a separate line.
+
+FORMAT:
+
+00:00-00:03 Chinese dialogue
+00:03-00:07 Chinese dialogue
+
+Return only the transcript.
+"""
+
+            with st.spinner("Transcribing Chinese speech..."):
 
                 response = client.models.generate_content(
                     model=MODEL,
                     contents=[
                         video_file,
-                        """
-                        Listen carefully to the Chinese speech.
-
-                        Transcribe all spoken Chinese dialogue
-                        accurately in Simplified Chinese.
-
-                        Requirements:
-
-                        1. Do not translate.
-                        2. Do not summarize.
-                        3. Do not invent dialogue.
-                        4. Include timestamps.
-                        5. Put each speech segment on a separate line.
-
-                        Format:
-                        00:00-00:05 Chinese dialogue
-
-                        Return only the transcript.
-                        """
+                        prompt
                     ]
                 )
 
@@ -211,7 +345,7 @@ if uploaded:
 
             if not transcript.strip():
                 raise RuntimeError(
-                    "Gemini returned an empty transcript."
+                    "No transcript returned."
                 )
 
             st.session_state.transcript_text = transcript
@@ -219,16 +353,18 @@ if uploaded:
             st.session_state.voice_script = ""
             st.session_state.dubbed_audio = None
             st.session_state.dubbed_video = None
+            st.session_state.subtitle_srt = ""
 
-            st.success(
-                "Chinese transcription completed!"
-            )
+            st.success("Chinese transcription completed!")
+
+            try:
+                client.files.delete(name=video_file.name)
+            except Exception:
+                pass
 
         except Exception as e:
 
-            st.error(
-                f"Transcription Error: {e}"
-            )
+            st.error(f"Transcription Error: {e}")
 
         finally:
 
@@ -236,26 +372,26 @@ if uploaded:
                 os.remove(video_path)
 
 
-# ==========================================
-# 7. DISPLAY CHINESE TRANSCRIPT
-# ==========================================
-
-st.text_area(
+transcript = st.text_area(
     "Chinese Transcript",
     key="transcript_text",
-    height=250
+    height=230
 )
 
 
-# ==========================================
-# 8. CHINESE TO KHMER TRANSLATION
-# ==========================================
+# ==================================================
+# 10. PROFESSIONAL KHMER TRANSLATION
+# ==================================================
 
 st.header("3. Chinese → Khmer Translation")
 
+st.info(
+    "ប្រព័ន្ធនេះផ្តោតលើភាសាខ្មែរធម្មជាតិ "
+    "ដោយមិនឱ្យភាសាចិន ឬអង់គ្លេសលាយចូលក្នុងប្រយោគខ្មែរ។"
+)
 
 if st.button(
-    "🌐 Translate to Khmer",
+    "🌐 Translate into Natural Khmer",
     use_container_width=True
 ):
 
@@ -263,76 +399,113 @@ if st.button(
 
     if not chinese_text:
 
-        st.warning(
-            "Please transcribe the video first."
-        )
+        st.warning("Please transcribe the video first.")
 
     else:
 
         try:
 
-            with st.spinner(
-                "Translating Chinese into Khmer..."
-            ):
+            prompt = f"""
+You are a professional Cambodian Khmer drama translator.
+
+Translate the following Simplified Chinese dialogue into
+natural, fluent, emotionally accurate Cambodian Khmer.
+
+IMPORTANT LANGUAGE RULES:
+
+1. The final translation MUST be written in Khmer script.
+2. Do not leave Chinese characters in the translation.
+3. Do not use English sentences.
+4. Do not mix Chinese, English and Khmer.
+5. Translate the meaning, not word-for-word mechanically.
+6. Use natural spoken Cambodian Khmer.
+7. Use appropriate pronouns and emotional expressions.
+8. Preserve the meaning of every sentence.
+9. Never summarize or omit dialogue.
+10. Never invent dialogue.
+11. Preserve every original timestamp exactly.
+12. Keep the original dialogue order.
+13. Translate names naturally into Khmer when appropriate.
+14. Do not add translator notes or explanations.
+
+OUTPUT FORMAT:
+
+00:00-00:03 | Khmer dialogue
+00:03-00:07 | Khmer dialogue
+
+IMPORTANT:
+Return only the translated Khmer dialogue.
+Do not include the original Chinese.
+
+CHINESE TRANSCRIPT:
+
+{chinese_text}
+"""
+
+            with st.spinner("Translating into Cambodian Khmer..."):
 
                 response = client.models.generate_content(
                     model=MODEL,
-                    contents=[
-                        f"""
-                        You are an expert Chinese-to-Khmer
-                        short drama translator.
-
-                        Translate this Chinese dialogue into
-                        natural, fluent, emotional spoken Khmer.
-
-                        Rules:
-
-                        1. Translate every dialogue accurately.
-                        2. Preserve the original meaning.
-                        3. Preserve emotion and speaking style.
-                        4. Keep timestamps exactly unchanged.
-                        5. Keep the original dialogue order.
-                        6. Do not summarize.
-                        7. Do not omit dialogue.
-                        8. Do not invent new dialogue.
-                        9. Use natural Cambodian Khmer.
-
-                        Return only the Khmer translation.
-
-                        CHINESE TRANSCRIPT:
-
-                        {chinese_text}
-                        """
-                    ]
+                    contents=prompt
                 )
 
             translated = response.text or ""
 
             if not translated.strip():
-                raise RuntimeError(
-                    "No Khmer translation returned."
+                raise RuntimeError("Empty translation.")
+
+            # Check for Chinese characters
+
+            has_chinese = bool(
+                re.search(
+                    r"[\u3400-\u4DBF\u4E00-\u9FFF]",
+                    translated
                 )
+            )
+
+            # Ask Gemini to clean mixed-language output
+
+            if has_chinese:
+
+                with st.spinner("Cleaning mixed-language text..."):
+
+                    clean_response = client.models.generate_content(
+                        model=MODEL,
+                        contents=f"""
+Rewrite the following dialogue into pure,
+natural Cambodian Khmer.
+
+Remove every Chinese character and English sentence.
+Keep all timestamps exactly unchanged.
+Do not omit any dialogue.
+Do not add new information.
+
+Return only Khmer dialogue with timestamps.
+
+TEXT:
+
+{translated}
+"""
+                    )
+
+                    translated = clean_response.text or translated
 
             st.session_state.khmer_translation = translated
             st.session_state.voice_script = translated
             st.session_state.dubbed_audio = None
             st.session_state.dubbed_video = None
 
-            st.success(
-                "Khmer translation completed!"
-            )
+            st.success("Khmer translation completed!")
 
         except Exception as e:
 
-            st.error(
-                f"Translation Error: {e}"
-            )
+            st.error(f"Translation Error: {e}")
 
 
 st.text_area(
     "Khmer Translation",
     key="khmer_translation",
-    height=280
+    height=300
 )
 
 
@@ -347,19 +520,62 @@ if st.session_state.khmer_translation:
     )
 
 
-# ==========================================
-# 9. KHMER VOICE SETTINGS
-# ==========================================
+# ==================================================
+# 11. SUBTITLE GENERATION
+# ==================================================
 
-st.header("4. Khmer AI Voice Settings")
+st.header("4. Khmer Subtitle Generator")
+
+if st.button(
+    "📝 Generate Khmer SRT Subtitles",
+    use_container_width=True
+):
+
+    try:
+
+        srt_data = create_srt(
+            st.session_state.khmer_translation
+        )
+
+        st.session_state.subtitle_srt = srt_data
+
+        st.success("Khmer subtitles created!")
+
+    except Exception as e:
+
+        st.error(f"Subtitle Error: {e}")
+
+
+if st.session_state.subtitle_srt:
+
+    st.text_area(
+        "SRT Preview",
+        value=st.session_state.subtitle_srt,
+        height=220
+    )
+
+    st.download_button(
+        "⬇️ Download Khmer SRT",
+        data=st.session_state.subtitle_srt.encode("utf-8"),
+        file_name="khmer_subtitles.srt",
+        mime="application/x-subrip",
+        use_container_width=True
+    )
+
+
+# ==================================================
+# 12. KHMER VOICE SETTINGS
+# ==================================================
+
+st.header("5. Khmer AI Voice Settings")
 
 st.info(
-    "Use [ប្រុស] for male dialogue and "
-    "[ស្រី] for female dialogue."
+    "ប្រើ [ប្រុស] សម្រាប់តួប្រុស និង [ស្រី] "
+    "សម្រាប់តួស្រី នៅមុខប្រយោគនីមួយៗ។"
 )
 
 default_voice = st.selectbox(
-    "Default Voice",
+    "Default Khmer Voice",
     [
         "Male - Piseth",
         "Female - Sreymom"
@@ -371,21 +587,17 @@ voice_script = st.text_area(
     key="voice_script",
     height=300,
     help=(
-        "Put each speaker's dialogue on a separate line. "
-        "Use [ប្រុស] and [ស្រី] to identify speakers."
+        "Keep timestamps. Add [ប្រុស] or [ស្រី] "
+        "before dialogue when needed."
     )
 )
 
 
-# ==========================================
-# 10. GENERATE INDIVIDUAL VOICES
-# ==========================================
+# ==================================================
+# 13. GENERATE KHMER VOICE
+# ==================================================
 
-async def generate_voice(
-    text,
-    voice,
-    output_path
-):
+async def generate_voice(text, voice, output_path):
 
     communicate = edge_tts.Communicate(
         text=text,
@@ -395,175 +607,117 @@ async def generate_voice(
     await communicate.save(output_path)
 
 
-def parse_speaker_line(line, default_voice):
+def create_dubbing_audio(script, default_voice):
 
-    text = line.strip()
+    segments = parse_dialogue(script)
 
-    if not text:
-        return None, None
-
-    if text.startswith("[ប្រុស]"):
-
-        voice = "km-KH-PisethNeural"
-        text = text.replace(
-            "[ប្រុស]", "", 1
-        ).strip()
-
-    elif text.startswith("[ស្រី]"):
-
-        voice = "km-KH-SreymomNeural"
-        text = text.replace(
-            "[ស្រី]", "", 1
-        ).strip()
-
-    elif default_voice == "Male - Piseth":
-
-        voice = "km-KH-PisethNeural"
-
-    else:
-
-        voice = "km-KH-SreymomNeural"
-
-    # Remove timestamps
-
-    text = re.sub(
-        r"^\d{2}:\d{2}(?:-\d{2}:\d{2})?\s*",
-        "",
-        text
-    )
-
-    if not text:
-        return None, None
-
-    return text, voice
-
-
-# ==========================================
-# 11. CREATE KHMER DUBBING AUDIO
-# ==========================================
-
-def create_dubbing_audio(
-    script,
-    default_voice
-):
-
-    lines = [
-        line.strip()
-        for line in script.splitlines()
-        if line.strip()
-    ]
+    if not segments:
+        raise ValueError(
+            "No valid timestamp dialogue found."
+        )
 
     with tempfile.TemporaryDirectory() as temp_dir:
 
-        wav_files = []
+        audio_files = []
 
-        for index, line in enumerate(lines):
+        for index, segment in enumerate(segments):
 
-            text, voice = parse_speaker_line(
-                line,
-                default_voice
-            )
+            text = segment["text"]
 
-            if not text:
-                continue
+            if segment["voice"] == "male":
+                voice = "km-KH-PisethNeural"
 
-            mp3_path = os.path.join(
+            elif segment["voice"] == "female":
+                voice = "km-KH-SreymomNeural"
+
+            elif default_voice == "Male - Piseth":
+                voice = "km-KH-PisethNeural"
+
+            else:
+                voice = "km-KH-SreymomNeural"
+
+            audio_path = os.path.join(
                 temp_dir,
                 f"voice_{index}.mp3"
-            )
-
-            wav_path = os.path.join(
-                temp_dir,
-                f"voice_{index}.wav"
             )
 
             asyncio.run(
                 generate_voice(
                     text,
                     voice,
-                    mp3_path
+                    audio_path
                 )
             )
 
-            # Normalize audio using FFmpeg
+            if not os.path.exists(audio_path):
+                raise RuntimeError(
+                    "Voice generation failed."
+                )
 
-            run_ffmpeg([
-                FFMPEG,
-                "-y",
-                "-i", mp3_path,
-                "-ar", "24000",
-                "-ac", "1",
-                "-c:a", "pcm_s16le",
-                wav_path
+            audio_files.append({
+                "path": audio_path,
+                "start": segment["start"]
+            })
+
+        # Build FFmpeg inputs
+
+        command = [FFMPEG, "-y"]
+
+        for item in audio_files:
+            command.extend([
+                "-i",
+                item["path"]
             ])
 
-            wav_files.append(wav_path)
+        filters = []
+        mix_inputs = []
 
-        if not wav_files:
+        for index, item in enumerate(audio_files):
 
-            raise ValueError(
-                "No valid dialogue found."
+            delay = int(item["start"] * 1000)
+
+            filters.append(
+                f"[{index}:a]"
+                f"adelay={delay}|{delay}"
+                f"[a{index}]"
             )
 
-        list_path = os.path.join(
-            temp_dir,
-            "audio_list.txt"
+            mix_inputs.append(
+                f"[a{index}]"
+            )
+
+        filter_complex = (
+            ";".join(filters)
+            + ";"
+            + "".join(mix_inputs)
+            + f"amix=inputs={len(audio_files)}:"
+              "duration=longest:"
+              "dropout_transition=0:"
+              "normalize=0,"
+              "aresample=24000[aout]"
         )
 
-        with open(
-            list_path,
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            for path in wav_files:
-
-                safe_path = path.replace(
-                    "\\", "/"
-                ).replace("'", "'\\''")
-
-                f.write(
-                    f"file '{safe_path}'\n"
-                )
-
-        combined_wav = os.path.join(
-            temp_dir,
-            "combined.wav"
-        )
-
-        run_ffmpeg([
-            FFMPEG,
-            "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", list_path,
-            "-c:a", "pcm_s16le",
-            combined_wav
-        ])
-
-        final_mp3 = os.path.join(
+        final_audio = os.path.join(
             temp_dir,
             "khmer_dubbing.mp3"
         )
 
-        run_ffmpeg([
-            FFMPEG,
-            "-y",
-            "-i", combined_wav,
-            "-c:a", "libmp3lame",
-            "-q:a", "3",
-            final_mp3
+        command.extend([
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[aout]",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            final_audio
         ])
 
-        with open(final_mp3, "rb") as f:
+        run_ffmpeg(command)
+
+        with open(final_audio, "rb") as f:
             return f.read()
-
-
-# ==========================================
-# 12. GENERATE VOICE BUTTON
-# ==========================================
-
-st.header("5. Generate Khmer AI Dubbing")
 
 
 if st.button(
@@ -575,9 +729,7 @@ if st.button(
 
     if not script:
 
-        st.warning(
-            "Please enter Khmer dialogue first."
-        )
+        st.warning("Please enter Khmer dialogue.")
 
     else:
 
@@ -595,24 +747,20 @@ if st.button(
             st.session_state.dubbed_audio = audio_data
             st.session_state.dubbed_video = None
 
-            st.success(
-                "Khmer AI Voice completed!"
-            )
+            st.success("Khmer AI voice generated!")
 
         except Exception as e:
 
-            st.error(
-                f"Voice Generation Error: {e}"
-            )
+            st.error(f"Voice Generation Error: {e}")
 
 
-# ==========================================
-# 13. AUDIO PREVIEW AND DOWNLOAD
-# ==========================================
+# ==================================================
+# 14. AUDIO PREVIEW
+# ==================================================
 
 if st.session_state.dubbed_audio:
 
-    st.subheader("Khmer Dubbing Audio Preview")
+    st.subheader("Khmer Audio Preview")
 
     st.audio(
         st.session_state.dubbed_audio,
@@ -620,7 +768,7 @@ if st.session_state.dubbed_audio:
     )
 
     st.download_button(
-        "⬇️ Download Khmer Dubbing MP3",
+        "⬇️ Download Khmer MP3",
         data=st.session_state.dubbed_audio,
         file_name="khmer_dubbing.mp3",
         mime="audio/mpeg",
@@ -628,33 +776,38 @@ if st.session_state.dubbed_audio:
     )
 
 
-# ==========================================
-# 14. EXPORT DUBBED MP4
-# ==========================================
+# ==================================================
+# 15. EXPORT FINAL VIDEO
+# ==================================================
 
 st.header("6. Export Khmer Dubbed Video")
 
-st.warning(
-    "This step replaces the original audio with "
-    "the generated Khmer audio. The video picture "
-    "is preserved."
+st.info(
+    "The original picture is preserved. "
+    "The original audio is replaced with Khmer AI audio. "
+    "Khmer subtitles are added as a selectable subtitle track."
 )
-
 
 if uploaded and st.session_state.dubbed_audio:
 
     if st.button(
-        "🎬 Export Khmer Dubbed MP4",
+        "🎬 Export Final Khmer MP4",
         use_container_width=True
     ):
 
         try:
 
+            if not st.session_state.subtitle_srt:
+
+                st.session_state.subtitle_srt = create_srt(
+                    st.session_state.voice_script
+                )
+
             with tempfile.TemporaryDirectory() as temp_dir:
 
                 video_path = os.path.join(
                     temp_dir,
-                    "original_video.mp4"
+                    "original.mp4"
                 )
 
                 audio_path = os.path.join(
@@ -662,94 +815,40 @@ if uploaded and st.session_state.dubbed_audio:
                     "khmer_audio.mp3"
                 )
 
+                srt_path = os.path.join(
+                    temp_dir,
+                    "subtitles.srt"
+                )
+
                 output_path = os.path.join(
                     temp_dir,
-                    "khmer_dubbed_video.mp4"
+                    "final_khmer_video.mp4"
                 )
 
-                with open(
-                    video_path,
-                    "wb"
-                ) as f:
-
+                with open(video_path, "wb") as f:
                     f.write(uploaded.getvalue())
 
-                with open(
-                    audio_path,
-                    "wb"
-                ) as f:
-
-                    f.write(
-                        st.session_state.dubbed_audio
-                    )
-
-                with st.spinner(
-                    "Creating Khmer dubbed MP4..."
-                ):
-
-                    run_ffmpeg([
-                        FFMPEG,
-                        "-y",
-                        "-i", video_path,
-                        "-i", audio_path,
-                        "-map", "0:v:0",
-                        "-map", "1:a:0",
-                        "-c:v", "copy",
-                        "-c:a", "aac",
-                        "-b:a", "192k",
-                        "-af", "apad",
-                        "-shortest",
-                        output_path
-                    ])
+                with open(audio_path, "wb") as f:
+                    f.write(st.session_state.dubbed_audio)
 
                 with open(
-                    output_path,
-                    "rb"
+                    srt_path,
+                    "w",
+                    encoding="utf-8-sig"
                 ) as f:
+                    f.write(st.session_state.subtitle_srt)
 
-                    video_data = f.read()
-
-                st.session_state.dubbed_video = video_data
-
-                st.success(
-                    "Khmer dubbed MP4 created successfully!"
-                )
-
-        except Exception as e:
-
-            st.error(
-                f"Video Export Error: {e}"
-            )
-
-
-# ==========================================
-# 15. FINAL VIDEO DOWNLOAD
-# ==========================================
-
-if st.session_state.dubbed_video:
-
-    st.subheader("Final Khmer Dubbed Video")
-
-    st.video(
-        st.session_state.dubbed_video
-    )
-
-    st.download_button(
-        "⬇️ Download Final Khmer MP4",
-        data=st.session_state.dubbed_video,
-        file_name="Chinese_to_Khmer_Dubbed.mp4",
-        mime="video/mp4",
-        use_container_width=True
-    )
-
-
-# ==========================================
-# 16. FOOTER
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "Chinese → Khmer AI Dubbing Studio | "
-    "Powered by Gemini AI, Edge TTS and FFmpeg"
-)
+                command = [
+                    FFMPEG,
+                    "-y",
+                    "-i", video_path,
+                    "-i", audio_path,
+                    "-i", srt_path,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-map", "2:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-c:s", "mov_text",
+                    "-metadata:s:s:0", "langua
