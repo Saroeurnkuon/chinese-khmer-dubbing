@@ -608,6 +608,7 @@ async def generate_voice(text, voice, output_path):
 
 
 
+
 def create_dubbing_audio(script, default_voice):
 
     segments = parse_dialogue(script)
@@ -617,6 +618,16 @@ def create_dubbing_audio(script, default_voice):
             "No valid timestamp dialogue found."
         )
 
+    # Check timestamp order and overlap
+    segments.sort(key=lambda x: x["start"])
+
+    for i in range(1, len(segments)):
+        if segments[i]["start"] < segments[i-1]["end"] - 0.01:
+            raise ValueError(
+                "Dialogue timestamps overlap. "
+                "Please correct the timestamps first."
+            )
+
     with tempfile.TemporaryDirectory() as temp_dir:
 
         audio_files = []
@@ -624,6 +635,10 @@ def create_dubbing_audio(script, default_voice):
         for index, segment in enumerate(segments):
 
             text = segment["text"]
+
+            start = segment["start"]
+            end = segment["end"]
+            target_duration = end - start
 
             if segment["voice"] == "male":
                 voice = "km-KH-PisethNeural"
@@ -637,97 +652,139 @@ def create_dubbing_audio(script, default_voice):
             else:
                 voice = "km-KH-SreymomNeural"
 
-            mp3_path = os.path.join(
+            audio_path = os.path.join(
                 temp_dir,
                 f"voice_{index}.mp3"
-            )
-
-            wav_path = os.path.join(
-                temp_dir,
-                f"voice_{index}.wav"
             )
 
             asyncio.run(
                 generate_voice(
                     text,
                     voice,
-                    mp3_path
+                    audio_path
                 )
             )
 
-            run_ffmpeg([
-                FFMPEG,
-                "-y",
-                "-i", mp3_path,
-                "-ar", "24000",
-                "-ac", "1",
-                "-c:a", "pcm_s16le",
-                wav_path
+            # Detect actual audio duration
+            probe = subprocess.run(
+                [FFMPEG, "-i", audio_path],
+                capture_output=True,
+                text=True
+            )
+
+            match = re.search(
+                r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)",
+                probe.stderr
+            )
+
+            if not match:
+                raise RuntimeError(
+                    "Cannot detect audio duration."
+                )
+
+            hours = int(match.group(1))
+            minutes = int(match.group(2))
+            seconds = float(match.group(3))
+
+            actual_duration = (
+                hours * 3600 +
+                minutes * 60 +
+                seconds
+            )
+
+            if target_duration <= 0:
+                raise ValueError(
+                    "Invalid dialogue timestamp."
+                )
+
+            # Calculate speed adjustment
+            speed = actual_duration / target_duration
+
+            # Build FFmpeg atempo filters
+            tempo_filters = []
+
+            while speed > 2.0:
+                tempo_filters.append("atempo=2.0")
+                speed /= 2.0
+
+            while speed < 0.5:
+                tempo_filters.append("atempo=0.5")
+                speed /= 0.5
+
+            tempo_filters.append(
+                f"atempo={speed:.5f}"
+            )
+
+            delay = int(start * 1000)
+
+            audio_files.append({
+                "path": audio_path,
+                "target": target_duration,
+                "delay": delay,
+                "tempo": ",".join(tempo_filters)
+            })
+
+        # Build timestamp synchronized audio
+        command = [FFMPEG, "-y"]
+
+        for item in audio_files:
+            command.extend([
+                "-i",
+                item["path"]
             ])
 
-            audio_files.append(wav_path)
+        filters = []
+        audio_labels = []
 
-        # Create silence between dialogue segments
+        for index, item in enumerate(audio_files):
 
-        silence_path = os.path.join(
-            temp_dir,
-            "silence.wav"
+            target = item["target"]
+            delay = item["delay"]
+            tempo = item["tempo"]
+
+            filters.append(
+                f"[{index}:a]"
+                f"{tempo},"
+                f"apad,"
+                f"atrim=duration={target:.3f},"
+                f"asetpts=PTS-STARTPTS,"
+                f"adelay={delay}|{delay}"
+                f"[a{index}]"
+            )
+
+            audio_labels.append(
+                f"[a{index}]"
+            )
+
+        filter_complex = (
+            ";".join(filters)
+            + ";"
+            + "".join(audio_labels)
+            + f"amix=inputs={len(audio_files)}:"
+              "duration=longest:"
+              "dropout_transition=0:"
+              "normalize=0,"
+              "aresample=24000[aout]"
         )
-
-        run_ffmpeg([
-            FFMPEG,
-            "-y",
-            "-f", "lavfi",
-            "-i", "anullsrc=r=24000:cl=mono",
-            "-t", "0.3",
-            "-c:a", "pcm_s16le",
-            silence_path
-        ])
-
-        # Build sequential audio list
-
-        list_path = os.path.join(
-            temp_dir,
-            "audio_list.txt"
-        )
-
-        with open(
-            list_path,
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            for index, path in enumerate(audio_files):
-
-                safe_path = path.replace("\\", "/")
-
-                f.write(f"file '{safe_path}'\n")
-
-                if index < len(audio_files) - 1:
-
-                    safe_silence = silence_path.replace(
-                        "\\", "/"
-                    )
-
-                    f.write(
-                        f"file '{safe_silence}'\n"
-                    )
 
         final_audio = os.path.join(
             temp_dir,
             "khmer_dubbing.mp3"
         )
 
-        run_ffmpeg([
-            FFMPEG,
-            "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", list_path,
-            "-c:a", "libmp3lame",
-            "-b:a", "128k",
+        command.extend([
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[aout]",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
             final_audio
         ])
+
+        run_ffmpeg(command)
 
         with open(final_audio, "rb") as f:
             return f.read()
