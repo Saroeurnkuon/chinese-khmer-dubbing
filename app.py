@@ -838,17 +838,22 @@ if uploaded and st.session_state.dubbed_audio:
                 ) as f:
                     f.write(st.session_state.subtitle_srt)
 
-                command = [
-                    FFMPEG,
-                    "-y",
-                    "-i", video_path,
-                    "-i", audio_path,
-                    "-i", srt_path,
-                    "-map", "0:v:0",
-                    "-map", "1:a:0",
-                    "-map", "2:0",
-                    "-c:v", "copy",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-c:s", "mov_text",
-                    "-metadata:s:s:0", "langua
+                
+command = [
+    FFMPEG,
+    "-y",
+    "-i", video_path,
+    "-i", audio_path,
+    "-i", srt_path,
+    "-map", "0:v:0",
+    "-map", "1:a:0",
+    "-map", "2:0",
+    "-c:v", "copy",
+    "-c:a", "aac",
+    "-b:a", "192k",
+    "-c:s", "mov_text",
+    "-metadata:s:s:0", "language=khm",
+    output_path
+]
+
+run_ffmpeg(command)
