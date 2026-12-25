@@ -607,6 +607,7 @@ async def generate_voice(text, voice, output_path):
     await communicate.save(output_path)
 
 
+
 def create_dubbing_audio(script, default_voice):
 
     segments = parse_dialogue(script)
@@ -636,88 +637,101 @@ def create_dubbing_audio(script, default_voice):
             else:
                 voice = "km-KH-SreymomNeural"
 
-            audio_path = os.path.join(
+            mp3_path = os.path.join(
                 temp_dir,
                 f"voice_{index}.mp3"
+            )
+
+            wav_path = os.path.join(
+                temp_dir,
+                f"voice_{index}.wav"
             )
 
             asyncio.run(
                 generate_voice(
                     text,
                     voice,
-                    audio_path
+                    mp3_path
                 )
             )
 
-            if not os.path.exists(audio_path):
-                raise RuntimeError(
-                    "Voice generation failed."
-                )
-
-            audio_files.append({
-                "path": audio_path,
-                "start": segment["start"]
-            })
-
-        # Build FFmpeg inputs
-
-        command = [FFMPEG, "-y"]
-
-        for item in audio_files:
-            command.extend([
-                "-i",
-                item["path"]
+            run_ffmpeg([
+                FFMPEG,
+                "-y",
+                "-i", mp3_path,
+                "-ar", "24000",
+                "-ac", "1",
+                "-c:a", "pcm_s16le",
+                wav_path
             ])
 
-        filters = []
-        mix_inputs = []
+            audio_files.append(wav_path)
 
-        for index, item in enumerate(audio_files):
+        # Create silence between dialogue segments
 
-            delay = int(item["start"] * 1000)
-
-            filters.append(
-                f"[{index}:a]"
-                f"adelay={delay}|{delay}"
-                f"[a{index}]"
-            )
-
-            mix_inputs.append(
-                f"[a{index}]"
-            )
-
-        filter_complex = (
-            ";".join(filters)
-            + ";"
-            + "".join(mix_inputs)
-            + f"amix=inputs={len(audio_files)}:"
-              "duration=longest:"
-              "dropout_transition=0:"
-              "normalize=0,"
-              "aresample=24000[aout]"
+        silence_path = os.path.join(
+            temp_dir,
+            "silence.wav"
         )
+
+        run_ffmpeg([
+            FFMPEG,
+            "-y",
+            "-f", "lavfi",
+            "-i", "anullsrc=r=24000:cl=mono",
+            "-t", "0.3",
+            "-c:a", "pcm_s16le",
+            silence_path
+        ])
+
+        # Build sequential audio list
+
+        list_path = os.path.join(
+            temp_dir,
+            "audio_list.txt"
+        )
+
+        with open(
+            list_path,
+            "w",
+            encoding="utf-8"
+        ) as f:
+
+            for index, path in enumerate(audio_files):
+
+                safe_path = path.replace("\\", "/")
+
+                f.write(f"file '{safe_path}'\n")
+
+                if index < len(audio_files) - 1:
+
+                    safe_silence = silence_path.replace(
+                        "\\", "/"
+                    )
+
+                    f.write(
+                        f"file '{safe_silence}'\n"
+                    )
 
         final_audio = os.path.join(
             temp_dir,
             "khmer_dubbing.mp3"
         )
 
-        command.extend([
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[aout]",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "128k",
+        run_ffmpeg([
+            FFMPEG,
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", list_path,
+            "-c:a", "libmp3lame",
+            "-b:a", "128k",
             final_audio
         ])
 
-        run_ffmpeg(command)
-
         with open(final_audio, "rb") as f:
             return f.read()
+
 
 
 if st.button(
