@@ -284,50 +284,66 @@ def build_voice_clips(items, workdir):
 
 
 def make_dub_audio(clips, duration, workdir, music_path=None, music_percent=5):
+    """Mix Khmer dialogue clearly, keep music quiet, and normalize final loudness."""
     inputs, filters, labels = [], [], []
+
     for i, (item, path) in enumerate(clips):
         inputs += ["-i", path]
-        start = max(0.0, float(item["start"]))
+        start = max(0.0, float(item.get("start", 0)))
         next_start = duration
         if i + 1 < len(clips):
-            next_start = max(start + 0.25, float(clips[i + 1][0]["start"]))
-        # Trim speech at the next speaker's start to reduce accidental overlap.
-        allowed = max(0.25, min(duration - start, next_start - start))
+            next_start = max(start + 0.25, float(clips[i + 1][0].get("start", start)))
+
+        allowed = max(0.25, min(max(0.25, duration - start), next_start - start))
         label = f"v{i}"
+        # Raise each TTS clip slightly before mixing. The limiter below prevents peaks.
         filters.append(
             f"[{i}:a]atrim=0:{allowed:.3f},asetpts=PTS-STARTPTS,"
-            f"adelay={int(start * 1000)}|{int(start * 1000)},"
-            f"aresample=44100[{label}]"
+            f"volume=1.6,adelay={int(start * 1000)}|{int(start * 1000)},"
+            f"aresample=48000[{label}]"
         )
         labels.append(f"[{label}]")
 
     if not labels:
         raise ValueError("មិនមានសំឡេងខ្មែរសម្រាប់បង្កើតទេ។")
 
+    # Disable amix auto-normalization; otherwise many dialogue clips can become quiet.
     filters.append(
         "".join(labels)
-        + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,"
+        + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize=0,"
         + f"atrim=0:{duration:.3f}[voice]"
     )
-    inputs_count = len(clips)
+
     output_label = "[voice]"
     if music_path and music_percent > 0:
         inputs += ["-stream_loop", "-1", "-i", music_path]
+        music_input_index = len(clips)
+        # Keep the background music at the requested low percentage (default 5%).
         music_volume = min(0.15, max(0.0, music_percent / 100.0))
         filters.append(
-            f"[{inputs_count}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
-            f"volume={music_volume:.3f},afade=t=in:st=0:d=2,"
+            f"[{music_input_index}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
+            f"aresample=48000,volume={music_volume:.3f},"
+            f"afade=t=in:st=0:d=2,"
             f"afade=t=out:st={max(0, duration - 3):.3f}:d=3[music]"
         )
-        filters.append("[voice][music]amix=inputs=2:duration=longest:dropout_transition=0[outa]")
-        output_label = "[outa]"
+        filters.append(
+            "[voice][music]amix=inputs=2:duration=longest:"
+            "dropout_transition=0:weights='1 1':normalize=0[mixed]"
+        )
+        output_label = "[mixed]"
+
+    # Final loudness target for consistent playback, with a peak limiter for safety.
+    filters.append(
+        f"{output_label}alimiter=limit=0.95:attack=5:release=50,"
+        "loudnorm=I=-16:TP=-1.5:LRA=11[final]"
+    )
 
     output_path = os.path.join(workdir, "khmer_dub_audio.m4a")
     run_ffmpeg(
         inputs + [
             "-filter_complex", ";".join(filters),
-            "-map", output_label, "-t", str(duration),
-            "-c:a", "aac", "-b:a", "192k", output_path,
+            "-map", "[final]", "-t", str(duration),
+            "-ar", "48000", "-c:a", "aac", "-b:a", "192k", output_path,
         ]
     )
     return output_path
