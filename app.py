@@ -16,7 +16,7 @@ from google import genai
 
 # =========================================================
 # Chinese -> Khmer AI Dubbing Studio
-# Resume-friendly translation + model selector
+# Duration-safe transcription, validated translation, safer dubbing
 # =========================================================
 
 st.set_page_config(
@@ -46,7 +46,6 @@ MODEL_CHOICES = [
 MALE_VOICE = "km-KH-PisethNeural"
 FEMALE_VOICE = "km-KH-SreymomNeural"
 
-# ---------- Session state ----------
 DEFAULTS = {
     "segments": [],
     "translated_segments": [],
@@ -58,6 +57,8 @@ DEFAULTS = {
     "translation_source_hash": "",
     "translation_model": "",
     "analysis_done": False,
+    "video_duration": 0.0,
+    "tts_warnings": [],
 }
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
@@ -98,8 +99,22 @@ def run_ffmpeg(args, timeout=1800):
         timeout=timeout,
     )
     if result.returncode != 0:
-        raise RuntimeError(result.stderr[-4500:])
+        raise RuntimeError(result.stderr[-5000:])
     return result
+
+
+def get_duration(path):
+    result = subprocess.run(
+        [get_ffmpeg(), "-i", path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr)
+    if not match:
+        raise ValueError("មិនអាចអានរយៈពេលវីដេអូ/សំឡេងបានទេ។")
+    h, m, s = match.groups()
+    return int(h) * 3600 + int(m) * 60 + float(s)
 
 
 def fmt_srt_time(seconds):
@@ -110,16 +125,25 @@ def fmt_srt_time(seconds):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-def create_srt(items):
+def create_srt(items, duration=None):
     rows = []
-    for i, item in enumerate(items, 1):
+    number = 0
+    for item in items:
+        phrase = str(item.get("khmer", "")).strip()
+        if not phrase:
+            continue
         start = max(0.0, float(item.get("start", 0)))
         end = max(start + 0.25, float(item.get("end", start + 2)))
-        phrase = str(item.get("khmer", "")).strip()
-        if phrase:
-            rows.append(
-                f"{i}\n{fmt_srt_time(start)} --> {fmt_srt_time(end)}\n{phrase}\n"
-            )
+        if duration is not None:
+            if start >= duration:
+                continue
+            end = min(end, duration)
+        if end <= start:
+            continue
+        number += 1
+        rows.append(
+            f"{number}\n{fmt_srt_time(start)} --> {fmt_srt_time(end)}\n{phrase}\n"
+        )
     return "\n".join(rows)
 
 
@@ -136,7 +160,7 @@ def parse_json_response(raw_text):
         raise ValueError("Gemini មិនបានផ្ញើ JSON ត្រឹមត្រូវទេ។")
 
 
-def normalize_segments(data):
+def normalize_segments(data, duration):
     raw = data.get("segments", []) if isinstance(data, dict) else data
     cleaned = []
     for item in raw:
@@ -144,7 +168,11 @@ def normalize_segments(data):
             start = max(0.0, float(item.get("start", 0)))
             end = max(start + 0.25, float(item.get("end", start + 2)))
             chinese = str(item.get("chinese", "")).strip()
-            if not chinese:
+            if not chinese or start >= duration:
+                continue
+            # Clip timestamps to the real uploaded video duration.
+            end = min(end, duration)
+            if end <= start:
                 continue
             cleaned.append({
                 "start": start,
@@ -155,9 +183,10 @@ def normalize_segments(data):
                 "emotion": str(item.get("emotion", "neutral")).lower(),
                 "chinese": chinese,
             })
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
             continue
-    return sorted(cleaned, key=lambda x: x["start"])
+    cleaned.sort(key=lambda x: (x["start"], x["end"]))
+    return cleaned
 
 
 def source_hash(segments):
@@ -170,22 +199,16 @@ def api_error_message(exc):
     low = msg.lower()
     if "429" in low or "resource_exhausted" in low or "quota" in low:
         return (
-            "Gemini API បានដល់កម្រិត Quota (429)។ កូដនេះមិនបន្ត Retry "
-            "ដោយស្វ័យប្រវត្តិទេ ដើម្បីកុំឱ្យខ្ជះខ្ជាយ Request។ "
-            "សូមរង់ចាំដល់ម៉ោងដែល Google បង្ហាញ ឬពិនិត្យ Quota/Billing "
-            "ក្នុង Google AI Studio។ ចំណែកដែលបានបកប្រែរួចនៅតែរក្សាទុកក្នុង Session "
-            "ហើយអាចបន្តបាន បើមិន Refresh/Restart App។"
+            "Gemini API បានដល់កម្រិត Quota (429)។ សូមរង់ចាំ ឬពិនិត្យ "
+            "Quota/Billing ក្នុង Google AI Studio។ Batch ដែលបានជោគជ័យមុននេះ "
+            "នៅក្នុង Session ប្រសិនបើមិន Refresh/Restart App។"
         )
     if "404" in low or "not_found" in low:
-        return (
-            "មិនអាចរកឃើញ Model នេះទេ ឬគណនី/API មិនមានសិទ្ធិប្រើ។ "
-            "សូមជ្រើស Model ផ្សេងក្នុង Sidebar។ ព័ត៌មានលម្អិត៖ " + msg[:700]
-        )
+        return "មិនអាចរកឃើញ Model នេះ ឬគណនី/API មិនមានសិទ្ធិប្រើ។ សូមជ្រើស Model ផ្សេង។ " + msg[:700]
     return msg[:1500]
 
 
 def call_gemini(client, model, contents):
-    # Retry only temporary server errors. Never repeatedly retry quota errors.
     for attempt in range(3):
         try:
             return client.models.generate_content(model=model, contents=contents)
@@ -215,22 +238,9 @@ def upload_video_to_gemini(client, path):
     raise TimeoutError("ការរៀបចំវីដេអូចំណាយពេលយូរពេក។")
 
 
-def normalize_translated_batch(data, batch):
-    raw = data.get("segments", []) if isinstance(data, dict) else data
-    result = []
-    for i, src in enumerate(batch):
-        item = raw[i] if i < len(raw) and isinstance(raw[i], dict) else {}
-        khmer = str(item.get("khmer", item.get("translation", ""))).strip()
-        result.append({**src, "khmer": khmer})
-    return result
-
-
-# ---------- Voice and video helpers ----------
+# ---------- Voice helpers ----------
 def choose_voice(item):
-    if item.get("gender") == "female":
-        voice = FEMALE_VOICE
-    else:
-        voice = MALE_VOICE
+    voice = FEMALE_VOICE if item.get("gender") == "female" else MALE_VOICE
     age = item.get("age_group", "adult")
     emotion = item.get("emotion", "neutral")
     rate, pitch = "+0%", "+0Hz"
@@ -254,112 +264,144 @@ async def save_tts(text, output_path, voice, rate, pitch):
     await communicate.save(output_path)
 
 
-def get_duration(path):
-    result = subprocess.run(
-        [get_ffmpeg(), "-i", path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr)
-    if not match:
-        raise ValueError("មិនអាចអានរយៈពេលវីដេអូបានទេ។")
-    h, m, s = match.groups()
-    return int(h) * 3600 + int(m) * 60 + float(s)
-
-
-def build_voice_clips(items, workdir):
+def build_voice_clips(items, duration, workdir):
     clips = []
+    warnings = []
+    valid_items = [
+        x for x in items
+        if x.get("khmer", "").strip()
+        and 0 <= float(x.get("start", 0)) < duration
+    ]
     progress = st.progress(0, text="កំពុងបង្កើតសំឡេងខ្មែរ...")
-    for index, item in enumerate(items):
+    for index, item in enumerate(valid_items):
         phrase = item.get("khmer", "").strip()
-        if not phrase:
-            continue
         voice, rate, pitch = choose_voice(item)
         path = os.path.join(workdir, f"voice_{index:04d}.mp3")
-        asyncio.run(save_tts(phrase, path, voice, rate, pitch))
-        clips.append((item, path))
-        progress.progress(int((index + 1) / max(1, len(items)) * 100))
-    return clips
+        try:
+            asyncio.run(save_tts(phrase, path, voice, rate, pitch))
+            if not os.path.exists(path) or os.path.getsize(path) < 500:
+                raise RuntimeError("ឯកសារសំឡេងទទេ ឬខូច")
+            clip_duration = get_duration(path)
+            clips.append({
+                "item": item,
+                "path": path,
+                "duration": clip_duration,
+            })
+        except Exception as exc:
+            warnings.append(
+                f"ប្រយោគម៉ោង {float(item.get('start', 0)):.2f}s មិនអាចបង្កើតសំឡេងបាន៖ {str(exc)[:180]}"
+            )
+        progress.progress(
+            int((index + 1) / max(1, len(valid_items)) * 100),
+            text=f"កំពុងបង្កើតសំឡេង {index + 1}/{len(valid_items)}",
+        )
+    return clips, warnings
 
 
 def make_dub_audio(clips, duration, workdir, music_path=None, music_percent=5):
-    """Mix Khmer dialogue clearly, keep music quiet, and normalize final loudness."""
-    inputs, filters, labels = [], [], []
+    """
+    Never trim a Khmer sentence to the next sentence's start.
+    TTS clips are placed sequentially if they would overlap. The final mix is
+    padded and trimmed to the exact source-video duration.
+    """
+    if not clips:
+        raise ValueError("មិនមានសំឡេងខ្មែរដែលអាចប្រើបានទេ។")
 
-    for i, (item, path) in enumerate(clips):
+    inputs = []
+    filters = []
+    labels = []
+    previous_end = 0.0
+
+    for i, clip in enumerate(clips):
+        item = clip["item"]
+        path = clip["path"]
+        clip_len = float(clip["duration"])
+        original_start = max(0.0, float(item.get("start", 0)))
+
+        # Preserve the original start when possible; prevent overlapping speech.
+        actual_start = max(original_start, previous_end)
+        if actual_start >= duration:
+            continue
+
+        # Speed up modestly only when a clip would run beyond the video end.
+        available = max(0.1, duration - actual_start)
+        speed = min(1.35, max(1.0, clip_len / available))
+        adjusted_len = clip_len / speed
+        if actual_start + adjusted_len > duration:
+            # Do not cut the sentence. Skip it rather than create truncated audio.
+            continue
+
+        input_index = len(inputs) // 2
         inputs += ["-i", path]
-        start = max(0.0, float(item.get("start", 0)))
-        next_start = duration
-        if i + 1 < len(clips):
-            next_start = max(start + 0.25, float(clips[i + 1][0].get("start", start)))
-
-        allowed = max(0.25, min(max(0.25, duration - start), next_start - start))
         label = f"v{i}"
-        # Raise each TTS clip slightly before mixing. The limiter below prevents peaks.
+        delay_ms = int(actual_start * 1000)
         filters.append(
-            f"[{i}:a]atrim=0:{allowed:.3f},asetpts=PTS-STARTPTS,"
-            f"volume=1.6,adelay={int(start * 1000)}|{int(start * 1000)},"
-            f"aresample=48000[{label}]"
+            f"[{input_index}:a]atempo={speed:.4f},"
+            f"asetpts=PTS-STARTPTS,volume=1.6,"
+            f"adelay={delay_ms}|{delay_ms},aresample=48000[{label}]"
         )
         labels.append(f"[{label}]")
+        previous_end = actual_start + adjusted_len
 
     if not labels:
-        raise ValueError("មិនមានសំឡេងខ្មែរសម្រាប់បង្កើតទេ។")
+        raise ValueError("មិនមានឃ្លាណាដែលអាចដាក់ក្នុងរយៈពេលវីដេអូបានទេ។")
 
-    # Disable amix auto-normalization; otherwise many dialogue clips can become quiet.
     filters.append(
         "".join(labels)
         + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize=0,"
-        + f"atrim=0:{duration:.3f}[voice]"
+        + f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[voice]"
     )
-
     output_label = "[voice]"
+
     if music_path and music_percent > 0:
+        music_index = len(labels)
         inputs += ["-stream_loop", "-1", "-i", music_path]
-        music_input_index = len(clips)
-        # Keep the background music at the requested low percentage (default 5%).
         music_volume = min(0.15, max(0.0, music_percent / 100.0))
         filters.append(
-            f"[{music_input_index}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
+            f"[{music_index}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=48000,volume={music_volume:.3f},"
             f"afade=t=in:st=0:d=2,"
             f"afade=t=out:st={max(0, duration - 3):.3f}:d=3[music]"
         )
         filters.append(
             "[voice][music]amix=inputs=2:duration=longest:"
-            "dropout_transition=0:weights='1 1':normalize=0[mixed]"
+            "dropout_transition=0:weights='1 1':normalize=0,"
+            f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[mixed]"
         )
         output_label = "[mixed]"
 
-    # Final loudness target for consistent playback, with a peak limiter for safety.
     filters.append(
         f"{output_label}alimiter=limit=0.95:attack=5:release=50,"
-        "loudnorm=I=-16:TP=-1.5:LRA=11[final]"
+        f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[final]"
     )
 
     output_path = os.path.join(workdir, "khmer_dub_audio.m4a")
     run_ffmpeg(
         inputs + [
             "-filter_complex", ";".join(filters),
-            "-map", "[final]", "-t", str(duration),
-            "-ar", "48000", "-c:a", "aac", "-b:a", "192k", output_path,
+            "-map", "[final]",
+            "-t", f"{duration:.3f}",
+            "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
+            output_path,
         ]
     )
     return output_path
 
 
-def export_video(video_path, audio_path, srt_text, workdir):
+def export_video(video_path, audio_path, srt_text, duration, workdir):
     srt_path = os.path.join(workdir, "khmer_subtitles.srt")
     with open(srt_path, "w", encoding="utf-8-sig") as f:
         f.write(srt_text)
     output_path = os.path.join(workdir, "Chinese_to_Khmer_Dubbed.mp4")
+    # Do not use -shortest: it can unexpectedly truncate the video.
     run_ffmpeg([
         "-i", video_path, "-i", audio_path, "-i", srt_path,
         "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         "-c:s", "mov_text", "-metadata:s:s:0", "language=khm",
-        "-shortest", output_path,
+        "-t", f"{duration:.3f}",
+        "-movflags", "+faststart",
+        output_path,
     ])
     return output_path
 
@@ -384,7 +426,6 @@ with st.sidebar:
         "ចំនួនប្រយោគក្នុង ១ Request",
         options=[5, 10, 15, 20, 25, 30],
         value=20,
-        help="Batch ធំប្រើ Request តិច ប៉ុន្តែបើមានបញ្ហា អាចកំណត់តូចជាងនេះ។",
     )
     st.caption("Quota 429៖ App នឹងឈប់ភ្លាមៗ មិន Retry ដដែលៗទេ។")
     st.divider()
@@ -405,6 +446,7 @@ music_file = st.file_uploader(
     type=["mp3", "wav", "m4a", "aac"],
     key="music_upload",
 )
+
 if uploaded_video:
     st.success(
         f"បានជ្រើសរើស៖ {uploaded_video.name} "
@@ -424,16 +466,25 @@ if st.button("🔍 ចាប់ផ្តើមសម្គាល់សំឡេ�
             video_path = os.path.join(workdir, uploaded_video.name)
             with open(video_path, "wb") as f:
                 f.write(uploaded_video.getbuffer())
+            duration = get_duration(video_path)
+            st.session_state.video_duration = duration
+
             with st.spinner("កំពុងបញ្ជូនវីដេអូទៅ Gemini..."):
                 gemini_file = upload_video_to_gemini(client, video_path)
-            prompt = """
-Analyze the Chinese video dialogue. Return ONLY valid JSON:
-{"segments":[{"start":0.0,"end":2.5,"speaker_id":"S1",
+
+            prompt = f"""
+Analyze the Chinese spoken dialogue in this video.
+The exact source video duration is {duration:.3f} seconds.
+Return ONLY valid JSON:
+{{"segments":[{{"start":0.0,"end":2.5,"speaker_id":"S1",
 "gender":"male|female|unknown","age_group":"child|adult|elderly|unknown",
 "emotion":"neutral|happy|sad|angry|crying|afraid|urgent",
-"chinese":"exact spoken Chinese dialogue"}]}
-Rules:
-- Use seconds matching the original video timeline.
+"chinese":"exact spoken Chinese dialogue"}}]}}
+Strict rules:
+- All timestamps MUST be on the original video timeline.
+- Every start must be >= 0 and strictly less than {duration:.3f}.
+- Every end must be greater than start and MUST NOT exceed {duration:.3f}.
+- Never create timestamps after the end of this video.
 - Keep each spoken sentence or short phrase as a separate segment.
 - Assign stable speaker IDs to the same voice.
 - Estimate gender/age only when reasonably clear; otherwise unknown.
@@ -442,9 +493,10 @@ Rules:
 - Keep chronological order.
 """
             response = call_gemini(client, model_name, [gemini_file, prompt])
-            segments = normalize_segments(parse_json_response(response.text))
+            segments = normalize_segments(parse_json_response(response.text), duration)
             if not segments:
-                raise ValueError("មិនរកឃើញប្រយោគចិនទេ។")
+                raise ValueError("មិនរកឃើញប្រយោគចិននៅក្នុងវីដេអូទេ។")
+
             st.session_state.segments = segments
             st.session_state.translated_segments = []
             st.session_state.translation_done = []
@@ -454,11 +506,19 @@ Rules:
             st.session_state.subtitle_srt = ""
             st.session_state.dubbed_video = None
             st.session_state.dubbed_audio = None
-            st.success(f"រកឃើញ {len(segments)} ប្រយោគ។")
+            st.session_state.analysis_done = True
+            st.success(
+                f"រកឃើញ {len(segments)} ប្រយោគ។ "
+                f"រយៈពេលវីដេអូ៖ {duration:.2f} វិនាទី។"
+            )
     except Exception as exc:
         st.error("មានបញ្ហា៖ " + api_error_message(exc))
 
 if st.session_state.segments:
+    st.caption(
+        f"រយៈពេលវីដេអូដែលបានកត់ត្រា៖ "
+        f"{st.session_state.video_duration:.2f} វិនាទី"
+    )
     st.dataframe([
         {
             "Start": round(x["start"], 2),
@@ -479,7 +539,7 @@ if st.session_state.segments:
     )
 
 
-# ---------- Step 2: Chunked translation with resume ----------
+# ---------- Step 2: Chunked translation with strict ID validation ----------
 st.subheader("3️⃣ បកប្រែជាភាសាខ្មែរ")
 if st.session_state.segments:
     total_segments = len(st.session_state.segments)
@@ -511,6 +571,7 @@ if st.session_state.segments:
             for chunk_no, indexes in enumerate(chunks):
                 if chunk_no in completed:
                     continue
+
                 batch = [st.session_state.segments[i] for i in indexes]
                 source = [
                     {
@@ -528,32 +589,48 @@ Translate the Chinese dialogue into natural conversational Cambodian Khmer.
 Return ONLY valid JSON in this exact shape:
 {"segments":[{"id":0,"khmer":"..."}]}
 Rules:
-- Translate every item; preserve the same IDs and order.
+- Translate every item exactly once.
+- Preserve the same IDs; do not omit, duplicate, or change IDs.
 - Use natural spoken Cambodian Khmer suitable for dubbing a short drama.
 - Do not use Chinese or English except unavoidable proper names.
 - Preserve meaning, emotion and character intent.
 - Do not add explanations or speaker labels.
 Input:
 """ + json.dumps(source, ensure_ascii=False)
+
                 response = call_gemini(client, model_name, prompt)
                 data = parse_json_response(response.text)
                 raw = data.get("segments", []) if isinstance(data, dict) else data
                 returned = {}
                 for item in raw:
-                    if isinstance(item, dict):
-                        try:
-                            returned[int(item.get("id"))] = str(item.get("khmer", "")).strip()
-                        except (TypeError, ValueError):
-                            pass
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        item_id = int(item.get("id"))
+                    except (TypeError, ValueError):
+                        continue
+                    if item_id in returned:
+                        raise ValueError(f"Gemini បានផ្ញើ ID {item_id} ស្ទួន។")
+                    returned[item_id] = str(item.get("khmer", "")).strip()
+
+                missing = [idx for idx in indexes if not returned.get(idx)]
+                extra = [idx for idx in returned if idx not in indexes]
+                if missing or extra:
+                    raise ValueError(
+                        f"Batch {chunk_no + 1} មិនពេញលេញ។ "
+                        f"ID បាត់៖ {missing}; ID មិនត្រូវការ៖ {extra}។ "
+                        "Batch នេះមិនត្រូវបានសម្គាល់ថាជោគជ័យទេ។ សូមចុចបន្តម្ដងទៀត។"
+                    )
+
                 for source_index, src in zip(indexes, batch):
                     translated_by_index[source_index] = {
                         **src,
-                        "khmer": returned.get(source_index, ""),
+                        "khmer": returned[source_index],
                         "_source_index": source_index,
                     }
+
                 st.session_state.translated_segments = [
-                    translated_by_index[i]
-                    for i in sorted(translated_by_index)
+                    translated_by_index[i] for i in sorted(translated_by_index)
                 ]
                 st.session_state.translation_done.append(chunk_no)
                 completed.add(chunk_no)
@@ -561,6 +638,7 @@ Input:
                     len(completed) / len(chunks),
                     text=f"បានបកប្រែ Batch {chunk_no + 1}/{len(chunks)}",
                 )
+
             st.session_state.translated_segments = [
                 {k: v for k, v in item.items() if k != "_source_index"}
                 for item in st.session_state.translated_segments
@@ -570,7 +648,8 @@ Input:
                 for x in st.session_state.translated_segments
             )
             st.session_state.subtitle_srt = create_srt(
-                st.session_state.translated_segments
+                st.session_state.translated_segments,
+                st.session_state.video_duration or None,
             )
             if len(st.session_state.translation_done) == len(chunks):
                 st.success("បកប្រែរួចរាល់ទាំងអស់!")
@@ -580,7 +659,7 @@ Input:
             st.error("បញ្ហាក្នុងការបកប្រែ៖ " + api_error_message(exc))
             st.warning(
                 "Batch ដែលបានបកប្រែជោគជ័យមុននេះត្រូវបានរក្សាទុកក្នុង Session។ "
-                "សូមកុំ Refresh ឬ Restart App ហើយចុចបន្តក្រោយពេល Quota ត្រឡប់មកវិញ។"
+                "សូមកុំ Refresh ឬ Restart App ហើយចុចបន្តក្រោយពេលបញ្ហាត្រូវបានដោះស្រាយ។"
             )
 
 if st.session_state.translated_segments:
@@ -589,7 +668,6 @@ if st.session_state.translated_segments:
         key="voice_script",
         height=260,
     )
-    # Reflect user edits back into translated segments for voice/subtitles.
     edited_lines = st.session_state.voice_script.splitlines()
     if len(edited_lines) == len(st.session_state.translated_segments):
         for i, line in enumerate(edited_lines):
@@ -597,7 +675,8 @@ if st.session_state.translated_segments:
                 r"^\[[^\]]+\]\s*", "", line
             ).strip()
         st.session_state.subtitle_srt = create_srt(
-            st.session_state.translated_segments
+            st.session_state.translated_segments,
+            st.session_state.video_duration or None,
         )
     st.download_button(
         "⬇️ ទាញយក Subtitle SRT",
@@ -612,6 +691,7 @@ if st.session_state.translated_segments:
             "translated_segments": st.session_state.translated_segments,
             "translation_done": st.session_state.translation_done,
             "model": model_name,
+            "video_duration": st.session_state.video_duration,
         }, ensure_ascii=False, indent=2).encode("utf-8"),
         file_name="khmer_translation_backup.json",
         mime="application/json",
@@ -632,30 +712,65 @@ if music_file:
 else:
     st.caption("មិនបានអាប់ឡូតតន្ត្រីទេ។")
 
-ready = bool(st.session_state.translated_segments) and all(
-    x.get("khmer", "").strip() for x in st.session_state.translated_segments
+ready = (
+    bool(st.session_state.translated_segments)
+    and len(st.session_state.translated_segments) == len(st.session_state.segments)
+    and all(x.get("khmer", "").strip() for x in st.session_state.translated_segments)
+    and len(st.session_state.translation_done) > 0
 )
-if st.button("🎙️ បង្កើតសំឡេង និងវីដេអូខ្មែរ", disabled=not ready or uploaded_video is None):
+if st.button(
+    "🎙️ បង្កើតសំឡេង និងវីដេអូខ្មែរ",
+    disabled=not ready or uploaded_video is None,
+):
     try:
         with tempfile.TemporaryDirectory() as workdir:
             video_path = os.path.join(workdir, uploaded_video.name)
             with open(video_path, "wb") as f:
                 f.write(uploaded_video.getbuffer())
             duration = get_duration(video_path)
+            st.session_state.video_duration = duration
+
+            # Reject stale analysis/translation that belongs to a different duration.
+            if st.session_state.segments and max(
+                float(x.get("start", 0)) for x in st.session_state.segments
+            ) >= duration:
+                raise ValueError(
+                    "ម៉ោងក្នុងបញ្ជីសំឡេងលើសពីវីដេអូបច្ចុប្បន្ន។ "
+                    "សូមចុចសម្គាល់សំឡេងចិនម្ដងទៀតសម្រាប់វីដេអូនេះ។"
+                )
+
             music_path = None
             if music_file and music_percent > 0:
                 music_path = os.path.join(workdir, music_file.name)
                 with open(music_path, "wb") as f:
                     f.write(music_file.getbuffer())
-            clips = build_voice_clips(st.session_state.translated_segments, workdir)
+
+            clips, warnings = build_voice_clips(
+                st.session_state.translated_segments, duration, workdir
+            )
+            if not clips:
+                raise ValueError("មិនអាចបង្កើតសំឡេងខ្មែរបានទេ។ សូមពិនិត្យអ៊ីនធឺណិត និង Edge TTS។")
+
             audio_path = make_dub_audio(
                 clips, duration, workdir, music_path, music_percent
             )
-            srt_text = create_srt(st.session_state.translated_segments)
-            output_path = export_video(video_path, audio_path, srt_text, workdir)
+            srt_text = create_srt(st.session_state.translated_segments, duration)
+            output_path = export_video(
+                video_path, audio_path, srt_text, duration, workdir
+            )
             st.session_state.dubbed_video = Path(output_path).read_bytes()
             st.session_state.dubbed_audio = Path(audio_path).read_bytes()
-            st.success("🎉 បង្កើតវីដេអូខ្មែររួចរាល់!")
+            st.session_state.tts_warnings = warnings
+
+            st.success(
+                f"🎉 បង្កើតវីដេអូខ្មែររួចរាល់! "
+                f"រយៈពេលវីដេអូ៖ {duration:.2f} វិនាទី។ "
+                f"បានបង្កើតសំឡេង {len(clips)}/{len(st.session_state.translated_segments)} ឃ្លា។"
+            )
+            if warnings:
+                st.warning("មានឃ្លាខ្លះបង្កើតសំឡេងមិនបាន៖")
+                for warning in warnings:
+                    st.write("- " + warning)
     except Exception as exc:
         st.error("មិនអាចបង្កើតវីដេអូបានទេ៖ " + api_error_message(exc))
 
@@ -677,6 +792,8 @@ if st.session_state.dubbed_video:
             file_name="khmer_dub_audio.m4a",
             mime="audio/mp4",
         )
+    if st.session_state.tts_warnings:
+        st.warning("សូមពិនិត្យបញ្ជីឃ្លាដែលបង្កើតសំឡេងមិនបានខាងលើ។")
 
 st.divider()
 st.caption(
