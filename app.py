@@ -39,8 +39,7 @@ st.markdown("""
 
 MAX_UPLOAD_MB = 400
 MODEL_CHOICES = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    gemini-3.5-flash-lite
 ]
 DEFAULT_MODEL = MODEL_CHOICES[0]
 MALE_VOICE = "km-KH-PisethNeural"
