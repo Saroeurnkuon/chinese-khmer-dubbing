@@ -38,7 +38,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 MAX_UPLOAD_MB = 400
-MODEL_CHOICES = [
+MODEL_CHOICES = MODEL_CHOICES = [
     "gemini-3.5-flash-lite",
 ]
 DEFAULT_MODEL = MODEL_CHOICES[0]
