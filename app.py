@@ -480,56 +480,71 @@ def make_voice_track(clips, duration, workdir, max_rate=1.65):
     return voice_path, warnings, accepted
 
 
+
 def mix_audio_tracks(video_path, voice_path, duration, workdir,
-                     original_percent=28, music_path=None, music_percent=2):
+                     original_percent=0, music_path=None, music_percent=2):
     """
-    Keep source ambience/effects at a low level throughout.
-    Original source audio is gently reduced while Khmer speech is active
-    using sidechain compression, rather than being completely removed.
+    Replace original Chinese audio completely.
+    Output contains Khmer TTS only, plus optional quiet background music.
+    Original video audio is NEVER included.
     """
-    inputs = ["-i", video_path, "-i", voice_path]
+
+    output_path = os.path.join(
+        workdir, "khmer_dub_audio.m4a"
+    )
+
+    inputs = ["-i", voice_path]
+
     filters = [
-        "[0:a]aresample=48000,volume={:.4f}[original]".format(
-            max(0.0, min(1.0, original_percent / 100.0))
-        ),
-        "[1:a]aresample=48000,volume=1.0[voice]",
-        # Voice triggers gentle ducking of original audio; ambience remains audible.
-        "[original][voice]sidechaincompress="
-        "threshold=0.025:ratio=5:attack=25:release=450:"
-        "makeup=1: knee=2:detection=rms[ducked]",
-        "[ducked][voice]amix=inputs=2:duration=longest:"
-        "dropout_transition=0:weights='1 1':normalize=0[base]",
+        f"[0:a]aresample=48000,volume=1.0,"
+        f"apad=whole_dur={duration:.3f},"
+        f"atrim=0:{duration:.3f}[voice]"
     ]
-    output_label = "[base]"
+
+    output_label = "[voice]"
 
     if music_path and music_percent > 0:
-        music_index = 2
         inputs += ["-stream_loop", "-1", "-i", music_path]
-        vol = max(0.0, min(0.05, music_percent / 100.0))
-        filters.extend([
-            f"[{music_index}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
-            f"aresample=48000,volume={vol:.4f},"
+
+        music_volume = min(
+            0.05,
+            max(0.0, music_percent / 100.0)
+        )
+
+        filters += [
+            f"[1:a]aresample=48000,"
+            f"atrim=0:{duration:.3f},"
+            f"asetpts=PTS-STARTPTS,"
+            f"volume={music_volume:.4f},"
             f"afade=t=in:st=0:d=2,"
             f"afade=t=out:st={max(0, duration - 3):.3f}:d=3[music]",
-            "[base][music]amix=inputs=2:duration=longest:"
-            "dropout_transition=0:normalize=0[mixed]",
-        ])
+
+            "[voice][music]amix=inputs=2:"
+            "duration=longest:normalize=0[mixed]"
+        ]
+
         output_label = "[mixed]"
 
-    filters.append(
-        f"{output_label}alimiter=limit=0.95:attack=5:release=50,"
-        f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[final]"
-    )
-    output_path = os.path.join(workdir, "khmer_dub_audio.m4a")
+    filters += [
+        f"{output_label}alimiter=limit=0.95,"
+        f"apad=whole_dur={duration:.3f},"
+        f"atrim=0:{duration:.3f}[final]"
+    ]
+
     run_ffmpeg(
         inputs + [
             "-filter_complex", ";".join(filters),
-            "-map", "[final]", "-t", f"{duration:.3f}",
-            "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
+            "-map", "[final]",
+            "-t", f"{duration:.3f}",
+            "-ar", "48000",
+            "-c:a", "aac",
+            "-b:a", "192k",
             output_path,
         ]
     )
+
     return output_path
+
 
 
 
