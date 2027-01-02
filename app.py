@@ -532,27 +532,54 @@ def mix_audio_tracks(video_path, voice_path, duration, workdir,
     return output_path
 
 
+
 def export_video(video_path, audio_path, srt_text, duration, workdir,
                  burn_subtitles=False):
     srt_path = os.path.join(workdir, "khmer_subtitles.srt")
+
     with open(srt_path, "w", encoding="utf-8-sig") as f:
         f.write(srt_text or "")
 
-    output_path = os.path.join(workdir, "Chinese_to_Khmer_Dubbed.mp4")
+    output_path = os.path.join(
+        workdir, "Chinese_to_Khmer_Dubbed.mp4"
+    )
+
+    # Add ALL input files before applying -map options.
     args = [
-        "-i", video_path, "-i", audio_path,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-t", f"{duration:.3f}", "-movflags", "+faststart",
+        "-i", video_path,
+        "-i", audio_path,
     ]
-    # Add a selectable soft subtitle track (not burned into picture).
-    if srt_text.strip():
+
+    has_subtitles = bool((srt_text or "").strip())
+
+    if has_subtitles:
+        args += ["-i", srt_path]
+
+    # Stream mapping comes after all input files.
+    args += [
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-t", f"{duration:.3f}",
+        "-movflags", "+faststart",
+    ]
+
+    # Add selectable Khmer subtitle track.
+    if has_subtitles:
         args += [
-            "-i", srt_path, "-map", "2:0",
-            "-c:s", "mov_text", "-metadata:s:s:0", "language=khm",
+            "-map", "2:0",
+            "-c:s", "mov_text",
+            "-metadata:s:s:0", "language=khm",
         ]
-    run_ffmpeg(args + [output_path])
+
+    args.append(output_path)
+
+    run_ffmpeg(args)
+
     return output_path
+
 
 
 # -------------------- Sidebar --------------------
