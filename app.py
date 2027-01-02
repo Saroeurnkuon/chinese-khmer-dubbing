@@ -162,17 +162,74 @@ def create_srt(items, duration=None):
     return "\n".join(rows)
 
 
+
 def parse_json_response(raw_text):
-    raw_text = (raw_text or "").strip()
-    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text, flags=re.I)
-    raw_text = re.sub(r"\s*```$", "", raw_text)
+    """
+    Robust JSON parser:
+    - Removes Markdown code fences.
+    - Repairs invalid backslash escapes.
+    - Extracts JSON object or array.
+    - Raises a readable error if parsing still fails.
+    """
+    if not raw_text:
+        raise ValueError("Gemini មិនបានផ្ញើលទ្ធផលមកទេ។")
+
+    text = str(raw_text).strip()
+
+    # Remove Markdown code fences
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+
+    # Remove BOM and invisible leading characters
+    text = text.lstrip("\ufeff\u200b\u2060").strip()
+
+    # Extract JSON object or array if extra text exists
+    start_positions = [
+        pos for pos in (text.find("{"), text.find("["))
+        if pos >= 0
+    ]
+
+    if start_positions:
+        start = min(start_positions)
+        text = text[start:]
+
+    # Repair invalid Unicode escape sequences such as \uXXXX
+    text = re.sub(
+        r"\\u(?![0-9a-fA-F]{4})",
+        r"\\\\u",
+        text
+    )
+
+    # Repair other invalid JSON backslash escapes
+    text = re.sub(
+        r'\\(?!["\\/bfnrtu])',
+        r"\\\\",
+        text
+    )
+
+    # First attempt: parse complete response
     try:
-        return json.loads(raw_text)
-    except Exception:
-        match = re.search(r"\{.*\}|\[.*\]", raw_text, re.S)
-        if match:
-            return json.loads(match.group(0))
-        raise ValueError("Gemini មិនបានផ្ញើ JSON ត្រឹមត្រូវទេ។")
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # Second attempt: extract the first complete JSON object/array
+    decoder = json.JSONDecoder()
+
+    for index, char in enumerate(text):
+        if char not in "{[":
+            continue
+        try:
+            result, _ = decoder.raw_decode(text[index:])
+            return result
+        except json.JSONDecodeError:
+            continue
+
+    raise ValueError(
+        "Gemini បានផ្ញើ JSON មិនត្រឹមត្រូវ។ "
+        "សូមចុចបកប្រែម្ដងទៀត។"
+    )
+
 
 
 def normalize_segments(data, duration):
@@ -232,18 +289,37 @@ def api_error_message(exc):
     return msg[:1800]
 
 
+
 def call_gemini(client, model, contents):
     for attempt in range(3):
         try:
-            return client.models.generate_content(model=model, contents=contents)
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config={
+                    "response_mime_type": "application/json"
+                }
+            )
+
         except Exception as exc:
             low = str(exc).lower()
-            if any(x in low for x in ["429", "quota", "resource_exhausted"]):
+
+            if any(x in low for x in [
+                "429", "quota", "resource_exhausted"
+            ]):
                 raise
-            temporary = any(x in low for x in ["503", "500", "unavailable", "overloaded"])
+
+            temporary = any(x in low for x in [
+                "503", "500", "unavailable", "overloaded"
+            ])
+
             if not temporary or attempt == 2:
                 raise
-            time.sleep((2 ** attempt) + random.uniform(0.3, 1.0))
+
+            time.sleep(
+                (2 ** attempt) + random.uniform(0.3, 1.0)
+            )
+
 
 
 def upload_video_to_gemini(client, path):
